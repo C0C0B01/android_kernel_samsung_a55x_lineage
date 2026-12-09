@@ -34,7 +34,7 @@ TRACE_EVENT(tracing_mark_write,
 #endif /* _MSCL_TRACE_H_ */
 
 #undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH .
+#define TRACE_INCLUDE_PATH ../../drivers/media/platform/exynos/scaler
 
 #undef TRACE_INCLUDE_FILE
 #define TRACE_INCLUDE_FILE mscl_trace

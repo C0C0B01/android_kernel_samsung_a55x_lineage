@@ -1815,6 +1815,13 @@ static int do_garbage_collect(struct f2fs_sb_info *sbi,
 					GET_SUM_BLOCK(sbi, segno));
 		f2fs_put_page(sum_page, 0);
 
+		if (IS_CURSEC(sbi, GET_SEC_FROM_SEG(sbi, segno))) {
+			f2fs_err(sbi, "%s: segment %u is used by log",
+							__func__, segno);
+			f2fs_bug_on(sbi, 1);
+			goto skip;
+		}
+
 		if (get_valid_blocks(sbi, segno, false) == 0)
 			goto freed;
 		if (gc_type == BG_GC && __is_large_section(sbi) &&
@@ -1825,7 +1832,7 @@ static int do_garbage_collect(struct f2fs_sb_info *sbi,
 
 		sum = page_address(sum_page);
 		if (type != GET_SUM_TYPE((&sum->footer))) {
-			f2fs_err(sbi, "Inconsistent segment (%u) type [%d, %d] in SSA and SIT",
+			f2fs_err(sbi, "Inconsistent segment (%u) type [%d, %d] in SIT and SSA",
 				 segno, type, GET_SUM_TYPE((&sum->footer)));
 			set_sbi_flag(sbi, SBI_NEED_FSCK);
 			f2fs_stop_checkpoint(sbi, false,
@@ -2076,13 +2083,74 @@ void f2fs_build_gc_manager(struct f2fs_sb_info *sbi)
 	init_atgc_management(sbi);
 }
 
-static int free_segment_range(struct f2fs_sb_info *sbi,
-				unsigned int secs, bool gc_only)
+int f2fs_gc_range(struct f2fs_sb_info *sbi,
+		unsigned int start_seg, unsigned int end_seg,
+		bool dry_run, unsigned int dry_run_sections, bool lock)
 {
-	unsigned int segno, next_inuse, start, end, end_secno;
+	struct f2fs_lock_context lc;
+	unsigned int segno;
+	unsigned int gc_secs = dry_run_sections;
+
+	if (unlikely(f2fs_cp_error(sbi)))
+		return -EIO;
+
+	for (segno = start_seg; segno <= end_seg; segno += sbi->segs_per_sec) {
+		struct gc_inode_list gc_list = {
+			.ilist = LIST_HEAD_INIT(gc_list.ilist),
+			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
+		};
+		int err = 0;
+
+		if (lock)
+			f2fs_down_write_trace(&sbi->gc_lock, &lc);
+
+		/*
+		 * avoid migrating empty section, as it can be allocated by
+		 * log in parallel.
+		 */
+		if (!get_valid_blocks(sbi, segno, true))
+			goto next;
+
+		if (IS_CURSEC(sbi, GET_SEC_FROM_SEG(sbi, segno)))
+			goto next;
+
+		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
+		put_gc_inode(&gc_list);
+
+		/* reset all pinned status during fggc */
+		f2fs_unpin_all_sections(sbi, true);
+
+		if (!dry_run && get_valid_blocks(sbi, segno, true)) {
+			err = -EAGAIN;
+			goto next;
+		}
+		if (dry_run && dry_run_sections &&
+			!get_valid_blocks(sbi, segno, true)) {
+			--gc_secs;
+			goto next;
+		}
+
+		if (fatal_signal_pending(current))
+			err = -ERESTARTSYS;
+next:
+		if (lock)
+			f2fs_up_write_trace(&sbi->gc_lock, &lc);
+		if (err)
+			return err;
+		if (dry_run && dry_run_sections && !gc_secs)
+			return 0;
+	}
+
+	return 0;
+}
+
+static int free_segment_range(struct f2fs_sb_info *sbi,
+				unsigned int secs, bool dry_run)
+{
+	unsigned int secno, next_inuse, start, end, end_secno;
 	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	int gc_mode, gc_type;
 	unsigned int freed_secs = 0;
+	int gc_mode, gc_type;
 	int err = 0;
 	int type;
 	unsigned long long gc_start_time = 0, gc_end_time = 0;
@@ -2101,43 +2169,27 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 	for (gc_type = BG_GC; gc_type <= FG_GC; gc_type++)
 		if (sbi->next_victim_seg[gc_type] >= start)
 			sbi->next_victim_seg[gc_type] = NULL_SEGNO;
+	mutex_unlock(&DIRTY_I(sbi)->seglist_lock);
 
 	spin_lock(&FREE_I(sbi)->segmap_lock);
-	for (segno = MAIN_SECS(sbi); segno <= end_secno; segno++) {
-		if (!test_bit(segno, FREE_I(sbi)->free_secmap))
+	for (secno = MAIN_SECS(sbi); secno <= end_secno; secno++) {
+		if (!test_bit(secno, FREE_I(sbi)->free_secmap))
 			freed_secs++;
 	}
 	FREE_I(sbi)->free_sections -= freed_secs;
 	spin_unlock(&FREE_I(sbi)->segmap_lock);
 
-	mutex_unlock(&DIRTY_I(sbi)->seglist_lock);
-
 	gc_start_time = local_clock();
 	/* Move out cursegs from the target range */
-	for (type = CURSEG_HOT_DATA; type < NR_CURSEG_TYPE; type++)
-		f2fs_allocate_segment_for_resize(sbi, type, start, end);
+	for (type = CURSEG_HOT_DATA; type < NR_CURSEG_TYPE; type++) {
+		err = f2fs_allocate_segment_for_resize(sbi, type, start, end);
+		if (err)
+			goto out;
+	}
 
 	/* do GC to move out valid blocks in the range */
-	for (segno = start; segno <= end; segno += sbi->segs_per_sec) {
-		struct gc_inode_list gc_list = {
-			.ilist = LIST_HEAD_INIT(gc_list.ilist),
-			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
-		};
-
-		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
-		put_gc_inode(&gc_list);
-
-		if (!gc_only && get_valid_blocks(sbi, segno, true)) {
-			f2fs_err(sbi, "do garbage collect but valid block exists %u", segno);
-			err = -EAGAIN;
-			goto out;
-		}
-		if (fatal_signal_pending(current)) {
-			err = -ERESTARTSYS;
-			goto out;
-		}
-	}
-	if (gc_only)
+	err = f2fs_gc_range(sbi, start, end, dry_run, 0, false);
+	if (err || dry_run)
 		goto out;
 
 	err = f2fs_write_checkpoint(sbi, &cpc);
@@ -2155,7 +2207,9 @@ static int free_segment_range(struct f2fs_sb_info *sbi,
 		f2fs_bug_on(sbi, 1);
 	}
 out:
+	spin_lock(&FREE_I(sbi)->segmap_lock);
 	FREE_I(sbi)->free_sections += freed_secs;
+	spin_unlock(&FREE_I(sbi)->segmap_lock);
 	MAIN_SECS(sbi) += secs;
 	return err;
 }
@@ -2279,13 +2333,14 @@ static int __f2fs_resize_fs(struct file *filp, __u64 block_count)
 		return -EINVAL;
 	}
 
+	err = mnt_want_write_file(filp);
+	if (err)
+		return err;
+
 	shrunk_blocks = old_block_count - block_count;
 	secs = div_u64(shrunk_blocks, BLKS_PER_SEC(sbi));
 
-	set_sbi_flag(sbi, SBI_IS_RESIZEFS);
-
 	/* stop other GC */
-
 	if (!f2fs_down_write_trylock_trace(&sbi->gc_lock, &glc)) {
 		err = -EAGAIN;
 		goto out_drop_write;
@@ -2320,7 +2375,7 @@ out_drop_write:
 
 	if (f2fs_readonly(sbi->sb)) {
 		thaw_super(sbi->sb);
-		return err;
+		return -EROFS;
 	}
 
 	f2fs_down_write_trace(&sbi->gc_lock, &glc);
@@ -2328,29 +2383,25 @@ out_drop_write:
 
 	spin_lock(&sbi->stat_lock);
 	if (shrunk_blocks + valid_user_blocks(sbi) +
-	    sbi->current_reserved_blocks + sbi->unusable_block_count +
-	    F2FS_OPTION(sbi).root_reserved_blocks > sbi->user_block_count) {
-		clear_sbi_flag(sbi, SBI_IS_RESIZEFS);
+		sbi->current_reserved_blocks + sbi->unusable_block_count +
+		F2FS_OPTION(sbi).root_reserved_blocks > sbi->user_block_count)
 		err = -ENOSPC;
-	} else {
+	else
 		sbi->user_block_count -= shrunk_blocks;
-	}
 	spin_unlock(&sbi->stat_lock);
 	if (err)
 		goto out_err;
 
+	set_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	err = free_segment_range(sbi, secs, false);
-	if (err) {
-		f2fs_err(sbi, "free segment range failed %d", err);
-		goto recover_out;
-	}
+	if (err)
+		goto recover_user_blocks;
 
 	update_sb_metadata(sbi, -secs);
 
 	err = f2fs_commit_super(sbi, false);
 	if (err) {
 		update_sb_metadata(sbi, secs);
-		f2fs_err(sbi, "f2fs commit super failed %d", err);
 		goto recover_out;
 	}
 
@@ -2363,16 +2414,16 @@ out_drop_write:
 		update_fs_metadata(sbi, secs);
 		update_sb_metadata(sbi, secs);
 		f2fs_commit_super(sbi, false);
-		f2fs_err(sbi, "f2fs write checkpoint failed %d", err);
 	}
 recover_out:
+	if (err) {
+		f2fs_bug_on(sbi, err == -EAGAIN);
+		set_sbi_flag(sbi, SBI_NEED_FSCK);
+		f2fs_err(sbi, "resize_fs failed, should run fsck to repair!");
+	}
+recover_user_blocks:
 	clear_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	if (err) {
-		if (err != -EAGAIN) {
-			set_sbi_flag(sbi, SBI_NEED_FSCK);
-			f2fs_err(sbi, "resize_fs failed, should run fsck to repair!");
-		}
-
 		spin_lock(&sbi->stat_lock);
 		sbi->user_block_count += shrunk_blocks;
 		spin_unlock(&sbi->stat_lock);
@@ -2393,11 +2444,12 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	unsigned long long resize_start_time = 0, resize_end_time = 0;
 
 	fua_mode = sbi->s_sec_cond_fua_mode;
-	sbi->s_sec_cond_fua_mode = F2FS_SEC_FUA_ALL;	
+	sbi->s_sec_cond_fua_mode = F2FS_SEC_FUA_ALL;
 	resize_start_time = local_clock();
 	err = __f2fs_resize_fs(filp, block_count);
 	resize_end_time = local_clock();
-	f2fs_update_sec_ddp_time_stats(sbi, resize_start_time, resize_end_time, DDP_SHRINK_ELAPSED_TIME);
+	f2fs_update_sec_ddp_time_stats(sbi, resize_start_time, resize_end_time,
+				       DDP_SHRINK_ELAPSED_TIME);
 	sbi->s_sec_cond_fua_mode = fua_mode;
 
 	if (err)
@@ -2407,78 +2459,4 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	f2fs_write_ddp_stats(sbi);
 
 	return err;
-}
-
-int f2fs_gc_for_pinned_type(struct f2fs_sb_info *sbi)
-{
-	unsigned int segno, secno, seg_freed;
-	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	struct gc_inode_list gc_list = {
-		.ilist = LIST_HEAD_INIT(gc_list.ilist),
-		.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
-	};
-	int ret = 0;
-	unsigned long long gc_start_time = 0, gc_end_time = 0;
-
-	f2fs_down_write(&sbi->gc_lock);
-
-	f2fs_unpin_all_sections(sbi, true);
-	f2fs_down_write(&sbi->cp_global_sem);
-	gc_start_time = local_clock();
-gc_more:
-	segno = NULL_SEGNO;
-
-	/* Get victim section in a limited space */
-	down_write(&SIT_I(sbi)->sentry_lock);
-	ret = f2fs_get_victim(sbi, &segno, FG_GC,
-			CURSEG_COLD_DATA_PINNED, LFS, 0);
-	if (ret == -ENODATA) {
-		unsigned int nr_secs = MAIN_SECS(sbi);
-
-		if (sbi->pin_guaranteed_blkaddr)
-			nr_secs = GET_SECNO(sbi, sbi->pin_guaranteed_blkaddr);
-
-		for (secno = 0; secno < nr_secs; secno++) {
-			segno = GET_SEG_FROM_SEC(sbi, secno);
-			if (sec_usage_check(sbi, secno))
-				continue;
-			if (f2fs_section_is_pinned(DIRTY_I(sbi), secno))
-				continue;
-			break;
-		}
-
-		if (secno < nr_secs)
-			ret = 0;
-	}
-	up_write(&SIT_I(sbi)->sentry_lock);
-
-	if (ret)
-		goto out;
-
-	/* do GC to move out valid blocks */
-	seg_freed = do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
-
-	if (seg_freed != sbi->segs_per_sec)
-		goto gc_more;
-
-	sbi->cur_victim_sec = NULL_SEGNO;
-
-	secno = GET_SEC_FROM_SEG(sbi, segno);
-	sbi->pin_reserved_sec = secno;
-
-	/* Checkpoint */
-	ret = f2fs_write_checkpoint(sbi, &cpc);
-out:
-	put_gc_inode(&gc_list);
-	gc_end_time = local_clock();
-
-	sbi->sec_stat.gc_count[FG_GC]++;
-	f2fs_update_gc_total_time(sbi, gc_start_time, gc_end_time, FG_GC);
-	f2fs_update_sec_ddp_time_stats(sbi, gc_start_time, gc_end_time, DDP_MIGRATED_TTIME);
-	sbi->sec_ddp_stat.ddp_stats[DDP_MIGRATED_SEG_COUNT] += seg_freed;
-
-	f2fs_up_write(&sbi->cp_global_sem);
-	f2fs_up_write(&sbi->gc_lock);
-
-	return ret;
 }
