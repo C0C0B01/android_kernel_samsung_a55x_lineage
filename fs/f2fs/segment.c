@@ -2688,7 +2688,6 @@ static int get_new_segment(struct f2fs_sb_info *sbi,
 	bool init = true;
 	bool retry = false;
 	bool sec_alloc_pin = pinning && sbi->pin_guaranteed_blkaddr;
-	bool need_bug_on = false;
 	int i;
 	int ret = 0;
 
@@ -2950,12 +2949,6 @@ static int change_curseg(struct f2fs_sb_info *sbi, int type)
 		/* GC won't be able to use stale summary pages by cp_error */
 		memset(curseg->sum_blk, 0, SUM_ENTRY_SIZE);
 		return PTR_ERR(sum_page);
-	}
-
-	/* W/A - prevent panic while shutdown */
-	if (unlikely(ignore_fs_panic && IS_ERR(sum_page))) {
-		//pr_err("%s: Ignore panic err=%ld\n", __func__, PTR_ERR(sum_page));
-		return;
 	}
 
 	sum_node = (struct f2fs_summary_block *)page_address(sum_page);

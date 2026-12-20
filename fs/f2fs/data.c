@@ -4407,13 +4407,11 @@ static void f2fs_swap_deactivate(struct file *file)
 static int f2fs_migrate_blocks_for_pinned_file(struct inode *inode, block_t start_blk,
 							unsigned int blkcnt)
 {
-	struct f2fs_lock_context lc;
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	unsigned int blk_per_sec = BLKS_PER_SEC(sbi);
 	unsigned int secidx;
 	unsigned int migrate_sec = (blkcnt + blk_per_sec - 1) / blk_per_sec;
 	unsigned int blkidx = start_blk;
-	unsigned int last_secno;
 	int ret = 0;
 
 	filemap_invalidate_lock(inode->i_mapping);
@@ -4421,30 +4419,15 @@ static int f2fs_migrate_blocks_for_pinned_file(struct inode *inode, block_t star
 	set_inode_flag(inode, FI_ALIGNED_WRITE);
 	set_inode_flag(inode, FI_OPU_WRITE);
 
-	last_secno = GET_SECNO(sbi, sbi->pin_guaranteed_blkaddr - 1);
 	for (secidx = 0; secidx < migrate_sec; secidx++) {
-		unsigned int secno, blkofs;
+		unsigned int blkofs;
 
 		f2fs_down_write(&sbi->pin_sem);
-
-		spin_lock(&FREE_I(sbi)->segmap_lock);
-		secno = find_next_zero_bit(FREE_I(sbi)->free_secmap,
-				MAIN_SECS(sbi), 0);
-		if (secno > last_secno) {
-			spin_unlock(&FREE_I(sbi)->segmap_lock);
-			ret = f2fs_gc_for_pinned_type(sbi);
-			if (ret) {
-				f2fs_up_write(&sbi->pin_sem);
-				goto done;
-			}
-		} else {
-			sbi->pin_reserved_sec = secno;
-			spin_unlock(&FREE_I(sbi)->segmap_lock);
+		ret = f2fs_allocate_pinning_section(sbi);
+		if (ret) {
+			f2fs_up_write(&sbi->pin_sem);
+			goto done;
 		}
-
-		f2fs_lock_op(sbi, &lc);
-		f2fs_allocate_new_section(sbi, CURSEG_COLD_DATA_PINNED, false);
-		f2fs_unlock_op(sbi, &lc);
 
 		set_inode_flag(inode, FI_SKIP_WRITES);
 

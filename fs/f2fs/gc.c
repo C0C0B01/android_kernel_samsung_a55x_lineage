@@ -2083,6 +2083,61 @@ void f2fs_build_gc_manager(struct f2fs_sb_info *sbi)
 	init_atgc_management(sbi);
 }
 
+int f2fs_gc_range(struct f2fs_sb_info *sbi,
+		unsigned int start_seg, unsigned int end_seg,
+		bool dry_run, unsigned int dry_run_sections, bool lock)
+{
+	struct f2fs_lock_context lc;
+	unsigned int segno;
+	unsigned int gc_secs = dry_run_sections;
+
+	if (unlikely(f2fs_cp_error(sbi)))
+		return -EIO;
+
+	for (segno = start_seg; segno <= end_seg; segno += sbi->segs_per_sec) {
+		struct gc_inode_list gc_list = {
+			.ilist = LIST_HEAD_INIT(gc_list.ilist),
+			.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
+		};
+		int err = 0;
+
+		if (lock)
+			f2fs_down_write_trace(&sbi->gc_lock, &lc);
+
+		/*
+		 * avoid migrating empty section, as it can be allocated by
+		 * log in parallel.
+		 */
+		if (!get_valid_blocks(sbi, segno, true))
+			goto next;
+
+		if (IS_CURSEC(sbi, GET_SEC_FROM_SEG(sbi, segno)))
+			goto next;
+
+		do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
+		put_gc_inode(&gc_list);
+
+		/* reset all pinned status during fggc */
+		f2fs_unpin_all_sections(sbi, true);
+
+		if (!dry_run && get_valid_blocks(sbi, segno, true)) {
+			err = -EAGAIN;
+			goto next;
+		}
+		if (dry_run && dry_run_sections &&
+			!get_valid_blocks(sbi, segno, true)) {
+			--gc_secs;
+			goto next;
+		}
+
+		if (fatal_signal_pending(current))
+			err = -ERESTARTSYS;
+next:
+		if (lock)
+			f2fs_up_write_trace(&sbi->gc_lock, &lc);
+		if (err)
+			return err;
+		if (dry_run && dry_run_sections && !gc_secs)
 			return 0;
 	}
 
@@ -2220,113 +2275,6 @@ static void update_fs_metadata(struct f2fs_sb_info *sbi, int secs)
 	}
 }
 
-int f2fs_resize_fs(struct file *filp, __u64 block_count)
-{
-	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(filp));
-	__u64 old_block_count, shrunk_blocks;
-	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	struct f2fs_lock_context lc;
-	struct f2fs_lock_context glc;
-	struct f2fs_lock_context clc;
-	unsigned int secs;
-	int err = 0;
-	__u32 rem;
-
-	old_block_count = le64_to_cpu(F2FS_RAW_SUPER(sbi)->block_count);
-	if (block_count > old_block_count)
-		return -EINVAL;
-
-	if (f2fs_is_multi_device(sbi)) {
-		int last_dev = sbi->s_ndevs - 1;
-		__u64 last_segs = FDEV(last_dev).total_segments;
-
-		if (block_count + last_segs * sbi->blocks_per_seg <=
-								old_block_count)
-			return -EINVAL;
-	}
-
-	/* new fs size should align to section size */
-	div_u64_rem(block_count, BLKS_PER_SEC(sbi), &rem);
-	if (rem)
-		return -EINVAL;
-
-	if (block_count == old_block_count)
-		return 0;
-
-	if (is_sbi_flag_set(sbi, SBI_NEED_FSCK)) {
-		f2fs_err(sbi, "Should run fsck to repair first.");
-		return -EFSCORRUPTED;
-	}
-
-	if (test_opt(sbi, DISABLE_CHECKPOINT)) {
-		f2fs_err(sbi, "Checkpoint should be enabled.");
-		return -EINVAL;
-	}
-
-	err = mnt_want_write_file(filp);
-	if (err)
-
-static void update_sb_metadata(struct f2fs_sb_info *sbi, int secs)
-{
-	struct f2fs_super_block *raw_sb = F2FS_RAW_SUPER(sbi);
-	int section_count;
-	int segment_count;
-	int segment_count_main;
-	long long block_count;
-	int segs = secs * sbi->segs_per_sec;
-
-	f2fs_down_write(&sbi->sb_lock);
-
-	section_count = le32_to_cpu(raw_sb->section_count);
-	segment_count = le32_to_cpu(raw_sb->segment_count);
-	segment_count_main = le32_to_cpu(raw_sb->segment_count_main);
-	block_count = le64_to_cpu(raw_sb->block_count);
-
-	raw_sb->section_count = cpu_to_le32(section_count + secs);
-	raw_sb->segment_count = cpu_to_le32(segment_count + segs);
-	raw_sb->segment_count_main = cpu_to_le32(segment_count_main + segs);
-	raw_sb->block_count = cpu_to_le64(block_count +
-					(long long)segs * sbi->blocks_per_seg);
-	if (f2fs_is_multi_device(sbi)) {
-		int last_dev = sbi->s_ndevs - 1;
-		int dev_segs =
-			le32_to_cpu(raw_sb->devs[last_dev].total_segments);
-
-		raw_sb->devs[last_dev].total_segments =
-						cpu_to_le32(dev_segs + segs);
-	}
-
-	f2fs_up_write(&sbi->sb_lock);
-}
-
-static void update_fs_metadata(struct f2fs_sb_info *sbi, int secs)
-{
-	int segs = secs * sbi->segs_per_sec;
-	long long blks = (long long)segs * sbi->blocks_per_seg;
-	long long user_block_count =
-				le64_to_cpu(F2FS_CKPT(sbi)->user_block_count);
-
-	SM_I(sbi)->segment_count = (int)SM_I(sbi)->segment_count + segs;
-	MAIN_SEGS(sbi) = (int)MAIN_SEGS(sbi) + segs;
-	MAIN_SECS(sbi) += secs;
-	FREE_I(sbi)->free_sections = (int)FREE_I(sbi)->free_sections + secs;
-	FREE_I(sbi)->free_segments = (int)FREE_I(sbi)->free_segments + segs;
-	F2FS_CKPT(sbi)->user_block_count = cpu_to_le64(user_block_count + blks);
-
-	if (f2fs_is_multi_device(sbi)) {
-		int last_dev = sbi->s_ndevs - 1;
-
-		FDEV(last_dev).total_segments =
-				(int)FDEV(last_dev).total_segments + segs;
-		FDEV(last_dev).end_blk =
-				(long long)FDEV(last_dev).end_blk + blks;
-#ifdef CONFIG_BLK_DEV_ZONED
-		FDEV(last_dev).nr_blkz = FDEV(last_dev).nr_blkz +
-					div_u64(blks, sbi->blocks_per_blkz);
-#endif
-	}
-}
-
 static void f2fs_update_sec_ddp_time_stats(struct f2fs_sb_info *sbi,
 		unsigned long long start, unsigned long long end, int type)
 {
@@ -2385,13 +2333,14 @@ static int __f2fs_resize_fs(struct file *filp, __u64 block_count)
 		return -EINVAL;
 	}
 
+	err = mnt_want_write_file(filp);
+	if (err)
+		return err;
+
 	shrunk_blocks = old_block_count - block_count;
 	secs = div_u64(shrunk_blocks, BLKS_PER_SEC(sbi));
 
-	set_sbi_flag(sbi, SBI_IS_RESIZEFS);
-
 	/* stop other GC */
-
 	if (!f2fs_down_write_trylock_trace(&sbi->gc_lock, &glc)) {
 		err = -EAGAIN;
 		goto out_drop_write;
@@ -2426,7 +2375,7 @@ out_drop_write:
 
 	if (f2fs_readonly(sbi->sb)) {
 		thaw_super(sbi->sb);
-		return err;
+		return -EROFS;
 	}
 
 	f2fs_down_write_trace(&sbi->gc_lock, &glc);
@@ -2434,17 +2383,16 @@ out_drop_write:
 
 	spin_lock(&sbi->stat_lock);
 	if (shrunk_blocks + valid_user_blocks(sbi) +
-	    sbi->current_reserved_blocks + sbi->unusable_block_count +
-	    F2FS_OPTION(sbi).root_reserved_blocks > sbi->user_block_count) {
-		clear_sbi_flag(sbi, SBI_IS_RESIZEFS);
+		sbi->current_reserved_blocks + sbi->unusable_block_count +
+		F2FS_OPTION(sbi).root_reserved_blocks > sbi->user_block_count)
 		err = -ENOSPC;
-	} else {
+	else
 		sbi->user_block_count -= shrunk_blocks;
-	}
 	spin_unlock(&sbi->stat_lock);
 	if (err)
 		goto out_err;
 
+	set_sbi_flag(sbi, SBI_IS_RESIZEFS);
 	err = free_segment_range(sbi, secs, false);
 	if (err)
 		goto recover_user_blocks;
@@ -2454,7 +2402,6 @@ out_drop_write:
 	err = f2fs_commit_super(sbi, false);
 	if (err) {
 		update_sb_metadata(sbi, secs);
-		f2fs_err(sbi, "f2fs commit super failed %d", err);
 		goto recover_out;
 	}
 
@@ -2467,7 +2414,6 @@ out_drop_write:
 		update_fs_metadata(sbi, secs);
 		update_sb_metadata(sbi, secs);
 		f2fs_commit_super(sbi, false);
-		f2fs_err(sbi, "f2fs write checkpoint failed %d", err);
 	}
 recover_out:
 	if (err) {
@@ -2498,11 +2444,12 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	unsigned long long resize_start_time = 0, resize_end_time = 0;
 
 	fua_mode = sbi->s_sec_cond_fua_mode;
-	sbi->s_sec_cond_fua_mode = F2FS_SEC_FUA_ALL;	
+	sbi->s_sec_cond_fua_mode = F2FS_SEC_FUA_ALL;
 	resize_start_time = local_clock();
 	err = __f2fs_resize_fs(filp, block_count);
 	resize_end_time = local_clock();
-	f2fs_update_sec_ddp_time_stats(sbi, resize_start_time, resize_end_time, DDP_SHRINK_ELAPSED_TIME);
+	f2fs_update_sec_ddp_time_stats(sbi, resize_start_time, resize_end_time,
+				       DDP_SHRINK_ELAPSED_TIME);
 	sbi->s_sec_cond_fua_mode = fua_mode;
 
 	if (err)
@@ -2512,78 +2459,4 @@ int f2fs_resize_fs(struct file *filp, __u64 block_count)
 	f2fs_write_ddp_stats(sbi);
 
 	return err;
-}
-
-int f2fs_gc_for_pinned_type(struct f2fs_sb_info *sbi)
-{
-	unsigned int segno, secno, seg_freed;
-	struct cp_control cpc = { CP_RESIZE, 0, 0, 0 };
-	struct gc_inode_list gc_list = {
-		.ilist = LIST_HEAD_INIT(gc_list.ilist),
-		.iroot = RADIX_TREE_INIT(gc_list.iroot, GFP_NOFS),
-	};
-	int ret = 0;
-	unsigned long long gc_start_time = 0, gc_end_time = 0;
-
-	f2fs_down_write(&sbi->gc_lock);
-
-	f2fs_unpin_all_sections(sbi, true);
-	f2fs_down_write(&sbi->cp_global_sem);
-	gc_start_time = local_clock();
-gc_more:
-	segno = NULL_SEGNO;
-
-	/* Get victim section in a limited space */
-	down_write(&SIT_I(sbi)->sentry_lock);
-	ret = f2fs_get_victim(sbi, &segno, FG_GC,
-			CURSEG_COLD_DATA_PINNED, LFS, 0);
-	if (ret == -ENODATA) {
-		unsigned int nr_secs = MAIN_SECS(sbi);
-
-		if (sbi->pin_guaranteed_blkaddr)
-			nr_secs = GET_SECNO(sbi, sbi->pin_guaranteed_blkaddr);
-
-		for (secno = 0; secno < nr_secs; secno++) {
-			segno = GET_SEG_FROM_SEC(sbi, secno);
-			if (sec_usage_check(sbi, secno))
-				continue;
-			if (f2fs_section_is_pinned(DIRTY_I(sbi), secno))
-				continue;
-			break;
-		}
-
-		if (secno < nr_secs)
-			ret = 0;
-	}
-	up_write(&SIT_I(sbi)->sentry_lock);
-
-	if (ret)
-		goto out;
-
-	/* do GC to move out valid blocks */
-	seg_freed = do_garbage_collect(sbi, segno, &gc_list, FG_GC, true);
-
-	if (seg_freed != sbi->segs_per_sec)
-		goto gc_more;
-
-	sbi->cur_victim_sec = NULL_SEGNO;
-
-	secno = GET_SEC_FROM_SEG(sbi, segno);
-	sbi->pin_reserved_sec = secno;
-
-	/* Checkpoint */
-	ret = f2fs_write_checkpoint(sbi, &cpc);
-out:
-	put_gc_inode(&gc_list);
-	gc_end_time = local_clock();
-
-	sbi->sec_stat.gc_count[FG_GC]++;
-	f2fs_update_gc_total_time(sbi, gc_start_time, gc_end_time, FG_GC);
-	f2fs_update_sec_ddp_time_stats(sbi, gc_start_time, gc_end_time, DDP_MIGRATED_TTIME);
-	sbi->sec_ddp_stat.ddp_stats[DDP_MIGRATED_SEG_COUNT] += seg_freed;
-
-	f2fs_up_write(&sbi->cp_global_sem);
-	f2fs_up_write(&sbi->gc_lock);
-
-	return ret;
 }

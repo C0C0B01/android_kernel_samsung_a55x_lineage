@@ -21,9 +21,9 @@
 #include <linux/slab.h>
 #include <soc/samsung/esca.h>
 
-#include "esca_drv.h"
-#include "esca_plg.h"
-#include "fw_header/flexpmu_dbg.h"
+#include "../esca_drv.h"
+#include "../esca_plg.h"
+#include "../fw_header/flexpmu_dbg.h"
 
 struct flexpmu_dbg *flxp_dbg;
 struct flexpmu_cpu_pm *flxp_cpu_pm;

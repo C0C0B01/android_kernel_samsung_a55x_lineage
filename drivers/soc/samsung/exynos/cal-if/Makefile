@@ -5,6 +5,7 @@
 # Object files in subdirectories
 
 obj-$(CONFIG_CAL_IF)			+= cmupmucal.o
+ccflags-y				+= -I$(srctree)/drivers/soc/samsung/exynos/cal-if -I$(srctree)/drivers/soc/samsung/exynos/cal-if/s5e8845
 cmupmucal-y				+= cal-if.o cmucal.o ra.o vclk.o pll_spec.o cmucal-debug.o
 cmupmucal-$(CONFIG_PMUCAL)		+= pmucal/pmucal_system.o pmucal/pmucal_local.o pmucal/pmucal_cpu.o pmucal/pmucal_rae.o pmucal/pmucal_powermode.o
 cmupmucal-$(CONFIG_PMUCAL_DBG)		+= pmucal/pmucal_dbg.o

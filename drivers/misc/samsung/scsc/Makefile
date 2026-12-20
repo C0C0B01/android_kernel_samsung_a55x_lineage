@@ -11,6 +11,7 @@ clean-files := *.o *.ko
 ifneq ($(CONFIG_SCSC_CORE),n)
 
 ccflags-y +=  -Iinclude/scsc
+ccflags-y += -I$(srctree)/drivers/misc/samsung/scsc -I$(srctree)/drivers/misc/samsung/scsc/modap
 ccflags-y += $(CONFIG_SAMSUNG_MAXWELL_EXTRA)
 
 ifneq ($(filter $(CONFIG_SCSC_MXLOGGER), y m),)
